@@ -572,7 +572,155 @@ adjust_config_with_unaligned_cpu_tp()  # CPU 特有的 TP 对齐调整
 | CPU | `platforms/cpu.py` | 较完整：gloo 通信、AMX 内核、共享内存 all-reduce |
 | Moore Threads MUSA | `platforms/musa.py` | 基础 attention 后端 |
 
-## 超越单机：多机部署方案
+## 分布式通信后端全景
+
+非 GPU 架构没有 NCCL，但 SGLang 通过多层抽象提供了替代方案。核心思路是：**用平台原生集合通信库替代 NCCL，用自定义 Communicator 包装差异**。
+
+### 各平台后端一览
+
+```
+设备类型    torch.distributed 后端    自定义 Communicator    底层库
+─────────  ───────────────────────  ───────────────────  ──────────
+CUDA       nccl                      PyNccl               libnccl.so
+ROCm/AMD   nccl（HIP 兼容层）          PyNccl               librccl.so
+NPU/Ascend hccl                      NpuCommunicator       torch_npu
+HPU/Habana hccl                      HpuCommunicator       htorch
+XPU/Intel  xccl                      XpuCommunicator       oneCCL
+MUSA       mccl                      PyNccl               libmccl.so
+CPU        gloo                      无（直接 torch.dist）   Gloo
+其他/未知  gloo（兜底）               无                    Gloo
+MLX/Apple  无分布式支持               N/A                  N/A
+```
+
+### 核心抽象层
+
+SGLang 有两层抽象来处理非 NCCL 后端，职责不同：
+
+#### 第一层：设备类型 → torch.distributed backend string
+
+```python
+# device_mixin.py:85-90
+_DEVICE_TO_DISTRIBUTED_BACKEND = {
+    "cuda": "nccl",
+    "xpu": "xccl",           # Intel 集体通信库
+    "hpu": "hccl",           # Habana 集体通信库
+    "cpu": "gloo",
+    "npu": "hccl",           # Ascend 集体通信库
+    "musa": "mccl",          # Moore Threads 集体通信库
+}
+```
+
+每个 `DeviceMixin` 子类可 override `get_torch_distributed_backend_str()`。未知设备类型默认 `"gloo"`。
+
+这个 backend string 被传给 `torch.distributed.init_process_group(backend=...)`，PyTorch 负责加载对应的通信库。
+
+#### 第二层：自定义 Communicator 包装差异
+
+`GroupCoordinator` 在初始化时条件创建平台专属的 Communicator：
+
+```python
+# parallel_state.py:492-502
+self.hpu_communicator = HpuCommunicator(group=self.device_group)
+self.xpu_communicator = XpuCommunicator(group=self.device_group)
+self.npu_communicator = NpuCommunicator(group=self.device_group)
+```
+
+这些 Communicator 不替代 torch.distributed，而是在其之上添加平台特殊逻辑：
+
+| Communicator | 做了什么 |
+|---|---|
+| `NpuCommunicator` | 包装 torch_npu 的 HCCL，处理 NPU 特有的 all-reduce 选项 |
+| `XpuCommunicator` | 包装 Intel oneCCL，处理 XPU 上的 all-gather 兼容性 |
+| `HpuCommunicator` | 调用 `torch.distributed.all_reduce` 后额外执行 `htorch.core.mark_step()` 触发 Habana 同步 |
+
+#### 第三层：GroupCoordinator 运行时通信器选择
+
+`GroupCoordinator.all_reduce()`（`parallel_state.py:620`）按优先级尝试多个通信路径：
+
+```python
+def all_reduce(self, input_):
+    # 1. HPU 特殊路径
+    if self.use_hpu_communicator:
+        return self.hpu_communicator.all_reduce(input_)
+    
+    # 2. XPU 特殊路径
+    if self.use_xpu_communicator and ...:
+        return self.xpu_communicator.all_reduce(input_)
+    
+    # 3. NPU 特殊路径
+    if self.use_npu_communicator:
+        return self.npu_communicator.all_reduce(input_)
+    
+    # 4. PyNccl（CUDA Graph 兼容模式）
+    if self.use_pynccl and self.pynccl_communicator:
+        return self.pynccl_communicator.all_reduce(input_)
+    
+    # 5. CustomAllReduce（CUDA 寄存器级优化）
+    if self.use_custom_allreduce:
+        return ...
+    
+    # 6. 兜底：原生 torch.distributed
+    torch.distributed.all_reduce(input_, group=self.device_group)
+    return input_
+```
+
+### NCCL 家族：不止 NVIDIA
+
+PyNccl 包装器（`pynccl_wrapper.py:56-63`）在运行时根据 `torch.version` 自动选择正确的共享库：
+
+```python
+if torch.version.cuda is not None:
+    so_file = "libnccl.so.2"       # NVIDIA
+elif torch.version.hip is not None:
+    so_file = "librccl.so.1"       # AMD ROCm
+elif hasattr(torch.version, "musa") and torch.version.musa is not None:
+    so_file = "libmccl.so.2"       # Moore Threads MUSA
+```
+
+**ROCm（AMD）** 是个特例——它的 `device_type` 是 `"cuda"`（PyTorch 的 HIP 兼容层），因此共享 CUDA 的全部代码路径，包括 `CustomAllReduce` 和 `PyNccl`。不需要单独的 Communicator 类。
+
+### NPU（Ascend）的方案
+
+NPU 是除 CUDA 外支持最完善的非 GPU 平台。其分布式方案：
+
+1. **torch.distributed 后端**：`"hccl"`（Huawei Collective Communication Library）
+2. **NpuCommunicator**：包装 HCCL，处理 NPU 特有选项
+3. **禁用 PyNccl**（`parallel_state.py:1700`）：NPU 不通过 ctypes 调用 NCCL
+4. **禁用 CustomAllReduce**（`npu/utils.py:78`）：NPU 不支持 CUDA IPC
+5. **Z-BAL 模式**：当 `SGLANG_ZBAL_LOCAL_MEM_SIZE > 0` 时，后端切换为 `"zbal"`
+6. **Attention 后端**：使用 `ascend` 后端替代 flash-attention
+
+### CPU 的方案
+
+CPU 用 Gloo 做分布式通信，但增加了共享内存优化：
+
+```python
+# parallel_state.py:639-643
+if input_.is_cpu:
+    if is_shm_available(input_.dtype, self.world_size, self.local_size):
+        torch.ops.sgl_kernel.shm_allreduce(input_, REDUCE_OP_SUM)  # 共享内存 all-reduce
+    else:
+        torch.distributed.all_reduce(input_, group=self.device_group)  # Gloo 兜底
+```
+
+当共享内存可用时（Intel AMX / ARM64），使用自定义 `shm_allreduce` 内核（通过 `mmap`），比 Gloo 快得多。
+
+### 不同平台能跑什么并行？
+
+| 平台 | TP | PP | EP | DP | PD 分离 |
+|---|---|---|---|---|---|
+| CUDA | ✅ NCCL | ✅ NCCL P2P | ✅ DeepEP/Mooncake | ✅ | ✅ Mooncake |
+| ROCm | ✅ RCCL | ✅ RCCL | ⚠️ 部分 | ✅ | ❌ |
+| NPU | ✅ HCCL | ✅ HCCL | ✅ AscendFuseEP | ✅ | ✅ Ascend |
+| XPU | ✅ XCCL | ❌ | ❌ | ✅ | ❌ |
+| HPU | ✅ HCCL | ❌ | ❌ | ✅ | ❌ |
+| CPU | ✅ Gloo | ❌ | ❌ | ✅ | ❌ |
+| MUSA | ✅ MCCL | ❌ | ❌ | ✅ | ❌ |
+| MLX | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+### 一句话总结
+
+**"没有 NCCL" 不意味着无法分布式推理。** 每个平台有自己的集合通信库（HCCL、XCCL、RCCL 等），SGLang 通过 `_DEVICE_TO_DISTRIBUTED_BACKEND` 字典 + 平台专属 Communicator 类 + `GroupCoordinator` 运行时选择链，在保持统一接口的同时支持不同硬件后端。
 
 当模型大到一台机器装不下时（例如 DeepSeek-V3 的 671B MoE），TP alone 不够。SGLang 提供了几种跨机部署策略，可根据模型架构和场景组合使用。
 
