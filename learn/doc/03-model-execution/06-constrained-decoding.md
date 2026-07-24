@@ -14,7 +14,7 @@
     ├── JSON Schema
     ├── 正则表达式
     ├── CFG 文法
-    └── 推理标签（<think> 等）
+    └── 推理标签（&lt;think&gt; 等）
     │
     ▼
 GrammarManager                       ← grammar_manager.py
@@ -29,7 +29,7 @@ Grammar 后端（多选一）
     ├── xgrammar_backend.py          ← XGrammar（BNF→token 掩码）
     ├── outlines_backend.py          ← Outlines（regex→FSM）
     ├── llguidance_backend.py        ← LLGuidance（缓存编译）
-    └── reasoner_grammar_backend.py  ← 推理器语法（<think> 标签）
+    └── reasoner_grammar_backend.py  ← 推理器语法（&lt;think&gt; 标签）
     │
     ▼
 词汇掩码（vocab_mask）
@@ -95,7 +95,7 @@ class GrammarManager:
 
 专门为**推理模型**（如 DeepSeek-R1 系列）设计的语法后端：
 
-- 处理 `<think>` / `</think>` 等推理标签的结构化输出
+- 处理 `&lt;think&gt;` / `&lt;/think&gt;` 等推理标签的结构化输出
 - 管理推理阶段与回答阶段的语法切换
 - 确保模型输出符合推理流程的格式要求
 
@@ -144,4 +144,4 @@ Step N: FSM 状态 = { 只能输出 '}' }
 - 了解四种语法后端（XGrammar / Outlines / LLGuidance / Reasoner）的差异
 - 理解词汇掩码如何与 `SamplingBatchInfo` 和 `Sampler` 集成
 - 掌握跳前向解码（jump-forward）的优化策略
-- 了解推理器语法后端对 <think> 标签的特殊处理
+- 了解推理器语法后端对 &lt;think&gt; 标签的特殊处理
