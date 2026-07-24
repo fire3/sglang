@@ -44,6 +44,7 @@ export default defineUserConfig({
           "/02-srt-core/08-detokenizer.md",
           "/02-srt-core/09-runtime-context.md",
           "/02-srt-core/10-observability.md",
+          "/02-srt-core/11-mooncake-transfer.md",
         ],
       },
     ],
