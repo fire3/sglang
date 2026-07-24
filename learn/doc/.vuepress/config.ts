@@ -78,6 +78,20 @@ export default defineUserConfig({
           "/04-distributed-advanced/09-hardware-backends.md",
         ],
       },
+      {
+        text: "阶段五：内存管理、性能优化与工程扩展",
+        link: "/05-memory-performance/",
+        children: [
+          "/05-memory-performance/01-mem-cache-overview.md",
+          "/05-memory-performance/02-radix-cache.md",
+          "/05-memory-performance/03-kv-cache-management.md",
+          "/05-memory-performance/04-hicache-swa-mamba.md",
+          "/05-memory-performance/05-lora.md",
+          "/05-memory-performance/06-cuda-kernels.md",
+          "/05-memory-performance/07-profiling-config.md",
+          "/05-memory-performance/08-batch-overlap-rust.md",
+        ],
+      },
     ],
   }),
 
