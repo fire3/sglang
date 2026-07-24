@@ -8,6 +8,113 @@
 > - `python/sglang/srt/environ.py`（Mooncake 环境变量定义）
 > - `docs_new/docs/advanced_features/pd_disaggregation.mdx`
 
+## 前置条件：RDMA 网络基础设施
+
+Mooncake 的跨机传输依赖 **RDMA（Remote Direct Memory Access）**。这不是"加个启动参数就有的"——你需要先搭建好物理网络。
+
+### 硬件要求
+
+| 组件 | 要求 | 说明 |
+|---|---|---|
+| **网卡** | InfiniBand HCA（如 Mellanox ConnectX 系列）或 **RoCE** 网卡 | 普通以太网卡不支持 RDMA |
+| **交换机** | InfiniBand 交换机或支持 RoCE 的以太网交换机 | PFC（优先级流控）需开启 |
+| **线缆** | IB 线缆 / 光模块 | 速率至少 100Gbps，生产环境通常 200-400Gbps |
+| **GPU** | NVIDIA GPU（H100/H800/B200 等） | Mooncake 做 GPU→GPU 直接传输 |
+
+> 如果**没有 RDMA 硬件**，可以用 `--disaggregation-transfer-backend mooncake_tcp` 调试，但走 TCP 延迟高得多，仅适用于功能验证。
+
+### 驱动与系统配置
+
+每个节点上需要：
+
+```bash
+# 1. 确认 RDMA 网卡被识别
+ibstat                    # InfiniBand 状态
+# 或
+ibv_devinfo               # 通用 RDMA 设备信息
+
+# 输出示例（应有类似以下内容）：
+# CA: 'mlx5_0'
+#      state: PORT_ACTIVE
+#      physical_state: LINK_UP
+```
+
+```bash
+# 2. 确认 GPU 与 RDMA 网卡的 NUMA 亲和性
+# 关键：GPU 和 IB 网卡应在同一 NUMA 节点，否则跨 NUMA 传输严重降速
+lstopo                     # 查看拓扑
+# 或
+nvidia-smi topo -m         # 查看 GPU 拓扑
+```
+
+```bash
+# 3. 加载 RDMA 驱动
+lsmod | grep mlx5          # Mellanox/ConnectX 系列
+# 应看到 mlx5_core、mlx5_ib 等模块已加载
+
+# 4. 确认 IPoIB 接口有 IP
+ip addr show ib0           # InfiniBand 接口
+# 或
+ip addr show ethX          # RoCE 接口
+```
+
+```bash
+# 5. 测试两台机器间的 RDMA 连通性
+# 节点 A 执行：
+ib_write_bw               # 或 rperf，用于 RDMA 带宽测试
+# 节点 B 连接节点 A：
+ib_write_bw <NODE_A_IP>
+
+# 确认带宽达到预期（如 200Gbps）
+```
+
+### InfiniBand 分区密钥（PKey）
+
+如果生产环境启用了 **InfiniBand 分区**（PKey 隔离），所有参与 PD 分离的节点必须在同一个 PKey 下，否则 RDMA 连接会被交换机拒绝：
+
+```bash
+# 查看当前 PKey
+cat /sys/class/infiniband/mlx5_0/ports/1/pkeys/*
+# 输出 0xFFFF 表示默认分区
+# 如果是 0x8001 等非默认值，确认所有节点一致
+```
+
+### RDMA 的可路由性
+
+Mooncake 的 RDMA 传输依赖 **网卡间的 L2 连通性**：
+
+| 场景 | 能否工作 | 说明 |
+|---|---|---|
+| 同交换机下 | ✅ | 标准配置 |
+| 跨交换机（IB） | ✅ | InfiniBand 交换机自动转发 |
+| 跨交换机（RoCE） | ⚠️ 需配置 | 需开启 DCQCN / PFC |
+| 跨网段 / 路由器 | ❌ | RDMA 通常是 L2 协议，不路由 |
+
+如果机器分布在不同的 IP 子网，RDMA 通常无法直接通信。
+
+### 分配 IP 地址
+
+每个节点的每个 RDMA 网卡需要分配 IP（IPoIB 或 RoCE）：
+
+```
+节点 A: ib0 = 192.168.100.1
+节点 B: ib0 = 192.168.100.2
+节点 C: ib0 = 192.168.100.3
+节点 D: ib0 = 192.168.100.4
+```
+
+IP 用于 Mooncake 内部 P2P 握手时互相发现 RDMA 端点。
+
+### 防火墙
+
+RDMA 通信使用特定 UDP 端口，需要在所有节点间放通：
+
+```bash
+# InfiniBand 使用端口 0-65535 的物理层通信，不经过传统 IP 栈
+# 但 Mooncake 的 RPC 通道使用 TCP 随机端口
+# 建议：节点间完全放通内网防火墙
+```
+
 ## 问题背景
 
 当模型大到一台机器装不下时，常用的方案是 TP + PP 或 TP + EP。但这些方案都有一个问题：**每层都跨机通信**，对网络延迟极其敏感。
