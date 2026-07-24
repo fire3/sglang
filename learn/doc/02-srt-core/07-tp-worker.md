@@ -571,3 +571,182 @@ adjust_config_with_unaligned_cpu_tp()  # CPU 特有的 TP 对齐调整
 | Apple MLX | `hardware_backend/mlx/` | tp_worker、model_runner、scheduler_mixin |
 | CPU | `platforms/cpu.py` | 较完整：gloo 通信、AMX 内核、共享内存 all-reduce |
 | Moore Threads MUSA | `platforms/musa.py` | 基础 attention 后端 |
+
+## 超越单机：多机部署方案
+
+当模型大到一台机器装不下时（例如 DeepSeek-V3 的 671B MoE），TP alone 不够。SGLang 提供了几种跨机部署策略，可根据模型架构和场景组合使用。
+
+### 概览
+
+```
+单机装不下 → 四种选择，按需组合
+                │
+    ┌───────────┼───────────┬────────────┐
+    ▼           ▼           ▼            ▼
+ Pipeline     Expert      Data       Disaggregated
+ Parallel    Parallel   Parallel    Prefill/Decode
+ (PP)        (EP)        (DP)         (PD)
+
+  分层切        MoE 专       请求级       分离预填充
+  模型层       家跨机        副本并行      和解码节点
+  到不同       分发                     
+  机器                                               
+```
+
+### 方案一：Pipeline Parallelism（PP）
+
+**适用场景**：非 MoE 的稠密模型（Llama、Qwen 等）。
+
+**原理**：将模型的不同层分配到不同机器，每台机器只计算自己的层。
+
+```
+节点 1（Rank 0-3）    节点 2（Rank 4-7）    节点 3（Rank 8-11）
+  Layers 0-10          Layers 11-20          Layers 21-30
+      │                     │                     │
+      └───── P2P send ──────┴───── P2P send ──────┘
+            (hidden states 跨机传输)
+```
+
+**启动命令**：
+
+```bash
+# 节点 0（主节点，192.168.1.1）
+python -m sglang.launch_server \
+  --model deepseek-v3 \
+  --tp-size 8 \
+  --pp-size 4 \
+  --nnodes 4 \
+  --node-rank 0 \
+  --dist-init-addr 192.168.1.1:5000
+
+# 节点 1（其他节点：--node-rank 递增）
+python -m sglang.launch_server \
+  --model deepseek-v3 \
+  --tp-size 8 \
+  --pp-size 4 \
+  --nnodes 4 \
+  --node-rank 1 \
+  --dist-init-addr 192.168.1.1:5000
+```
+
+**特点**：
+- 每层都跨机传输一次 hidden states，通信量正比于 hidden_dim
+- 微批次调度（`scheduler_pp_mixin.py`）通过异步 P2P send/recv 减少气泡
+- `--enable-dynamic-chunking` 对长上下文动态分块，进一步减小气泡
+- **与 speculative decoding 不兼容**（`server_args.py:7638-7641`）
+- **与 PD 分离暂不兼容**（文档标注"To be added"）
+
+### 方案二：Expert Parallelism（EP）
+
+**适用场景**：MoE 模型（DeepSeek-V3、Mixtral、Qwen2-MoE 等）。
+
+**原理**：MoE 模型的 FFN 层中包含多个"专家"，不同专家可放到不同机器上，每台机器只计算一部分专家。这是 MoE 模型最高效的跨机方案。
+
+```
+节点 1（4 GPU）        节点 2（4 GPU）
+  Expert 0-31            Expert 32-63
+  Shared Expert          Shared Expert
+  
+  输入 token 通过 all-to-all 分发到对应专家所在节点
+```
+
+**启动**：
+
+```bash
+# 使用 Mooncake RDMA 后端跨机
+python -m sglang.launch_server \
+  --model deepseek-v3 \
+  --tp-size 8 \
+  --ep-size 16 \
+  --nnodes 2 \
+  --moe-a2a-backend mooncake
+```
+
+**特点**：
+- 只需在 MoE 层跨机传输激活值（all-to-all），非 MoE 层仍在单机 TP 内
+- DeepEP + Mooncake 支持 RDMA 跨机 all-to-all，延迟可控
+- EP 与 TP 可组合：`ep_size > tp_size` 时自动启用跨机 EP
+- 还支持 **弹性 EP**（`--elastic-ep-backend mooncake`）：运行时动态加入新节点扩容，无需重启
+
+### 方案三：Disaggregated Prefill/Deode（PD 分离）
+
+**适用场景**：长上下文、高吞吐生产环境。
+
+**原理**：将 Prefill（预填充）和 Decode（解码）拆到不同机器集群上。Prefill 节点处理 prompt 后，通过 RDMA 把 KV Cache 传输给 Decode 节点。
+
+```
+客户端
+  │
+  ▼
+Prefill 节点集群（多台机器，TP+DP）
+  │  计算 KV Cache
+  │  RDMA 传输
+  ▼
+Decode 节点集群（多台机器，TP+DP）
+  │  增量解码
+  ▼
+  响应
+```
+
+**启动**：
+
+```bash
+# Prefill 节点
+python -m sglang.launch_server \
+  --model deepseek-v3 \
+  --tp-size 16 --dp-size 8 --enable-dp-attention \
+  --nnodes 2 --node-rank 0 \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake
+
+# Decode 节点
+python -m sglang.launch_server \
+  --model deepseek-v3 \
+  --tp-size 16 --dp-size 8 --enable-dp-attention \
+  --nnodes 2 --node-rank 0 \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake
+```
+
+**特点**：
+- Prefill 和 Decode 可独立扩缩（不同 TP 规模、不同节点数）
+- 异构 TP：prefill 和 decode 可使用不同 `tp-size`，通过 staging buffer 转换
+- 生产环境配合 **SMG（SGLang Model Gateway）** 做负载均衡和容错
+- 是目前 SGLang 最推荐的大模型生产部署方案
+
+### 方案四：Data Parallelism（DP / DPA）
+
+**适用场景**：吞吐优先，模型单机能装下但需要多机水平扩展。
+
+**原理**：多台机器各跑一份完整的模型副本，通过 `--enable-dp-attention` 跨机做 attention 同步：
+
+```bash
+# 每台机器跑完全相同的模型
+# 通过 DP Attention 在 decode 阶段跨机合并 attention 输出
+python -m sglang.launch_server \
+  --model llama-70b \
+  --tp-size 8 \
+  --dp-size 4 \
+  --enable-dp-attention \
+  --nnodes 4
+```
+
+**约束**：
+- 纯 DP（不带 dp-attention）不支持跨机（`server_args.py:7643-7645`）
+- 必须启用 `--enable-dp-attention` 才能多机 DP
+
+### 组合策略（生产环境典型配置）
+
+| 场景 | 推荐组合 | 命令行示意 |
+|---|---|---|
+| 稠密模型太大 | TP + PP | `--tp-size 8 --pp-size 4 --nnodes 4` |
+| MoE 模型太大 | TP + EP | `--tp-size 8 --ep-size 32 --nnodes 4 --moe-a2a-backend mooncake` |
+| 生产高吞吐 | TP + DP + PD | `--tp-size 8 --dp-size 4 --disaggregation-mode prefill/decode` |
+| 弹性扩容 | EP + 弹性 EP | `--ep-size 8 --elastic-ep-backend mooncake --ep-join-mode scale` |
+
+### 注意事项
+
+1. **网络硬件**：PP、EP（Mooncake）、PD 分离都依赖 **RDMA（InfiniBand / RoCE）** 才能达到可用延迟。没有 RDMA 时跨机通信会成为瓶颈。
+2. **TP 仍是基础**：无论哪种方案，单机内部几乎总是用 TP 利用 NVLink 做 GPU 间通信。跨机方案是 TP 之上叠加的。
+3. **并非所有方案可混用**：PP + PD 分离尚未支持，speculative decoding + PP 不兼容——组合前需核对 `server_args.py` 中的校验逻辑。
+4. **显存规划**：PP 和 EP 每台机器只存部分参数，单机显存需求大幅降低。PD 分离则是减少每台机器的峰值显存（Prefill 需要更多算力，Decode 需要更多 KV Cache 空间）。
