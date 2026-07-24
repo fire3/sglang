@@ -63,6 +63,21 @@ export default defineUserConfig({
           "/03-model-execution/10-jit-kernel.md",
         ],
       },
+      {
+        text: "阶段四：分布式计算与高级特性",
+        link: "/04-distributed-advanced/",
+        children: [
+          "/04-distributed-advanced/01-distributed-basics.md",
+          "/04-distributed-advanced/02-tensor-parallelism.md",
+          "/04-distributed-advanced/03-pipeline-data-parallelism.md",
+          "/04-distributed-advanced/04-expert-parallelism.md",
+          "/04-distributed-advanced/05-pd-disaggregation.md",
+          "/04-distributed-advanced/06-kv-cache-transfer.md",
+          "/04-distributed-advanced/07-speculative-decoding.md",
+          "/04-distributed-advanced/08-ray-dllm.md",
+          "/04-distributed-advanced/09-hardware-backends.md",
+        ],
+      },
     ],
   }),
 
