@@ -47,6 +47,22 @@ export default defineUserConfig({
           "/02-srt-core/11-mooncake-transfer.md",
         ],
       },
+      {
+        text: "阶段三：模型执行与推理核心",
+        link: "/03-model-execution/",
+        children: [
+          "/03-model-execution/01-model-loading.md",
+          "/03-model-execution/02-models.md",
+          "/03-model-execution/03-layers.md",
+          "/03-model-execution/04-model-executor.md",
+          "/03-model-execution/05-sampling.md",
+          "/03-model-execution/06-constrained-decoding.md",
+          "/03-model-execution/07-compilation.md",
+          "/03-model-execution/08-multimodal.md",
+          "/03-model-execution/09-weight-sync.md",
+          "/03-model-execution/10-jit-kernel.md",
+        ],
+      },
     ],
   }),
 
