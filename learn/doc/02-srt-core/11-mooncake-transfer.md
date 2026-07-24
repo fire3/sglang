@@ -241,6 +241,81 @@ Prefill 进程 → RDMA Write → Decode 进程
 
 **Router 在路由完请求后就退出了数据路径**——它不参与 RDMA 传输，不参与 KV Cache 管理，只负责"指路"。
 
+### 节点发现链：节点之间如何互相找到对方？
+
+这是最容易误解的地方。启动参数里**没有一个地方说"这些 IP 属于同一个集群"**。实际上，节点发现是分层完成的，每一层用不同的机制：
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│  第一层：torch.distributed 初始化                                  │
+│  ─────────────────────────────                                   │
+│  参数：--dist-init-addr <MASTER_IP>:<PORT>                        │
+│       --nnodes N --node-rank <RANK>                              │
+│                                                                   │
+│  机制：TCPStore（主节点监听，其他节点连接）                            │
+│  ┌──────────┐     ┌──────────┐     ┌──────────┐                  │
+│  │ Node 0   │     │ Node 1   │     │ Node 2   │                  │
+│  │ rank=0   │◄───►│ rank=1   │◄───►│ rank=2   │                  │
+│  │ master   │     │ worker   │     │ worker   │                  │
+│  └────┬─────┘     └────┬─────┘     └────┬─────┘                  │
+│       │                │                │                         │
+│       └── dist-init-addr ───────────────┘                         │
+│         10.0.0.1:25000 指向 master                                 │
+│                                                                   │
+│  目的：建立 NCCL 通信域（TP/PP 的 all-reduce 用）                   │
+│  不用于：Mooncake 传输、KV 传输控制面                                │
+├──────────────────────────────────────────────────────────────────┤
+│  第二层：Mooncake P2P 发现（RDMA 数据面）                            │
+│  ─────────────────────────────────────                             │
+│  参数：--disaggregation-ib-device mlx5_0                           │
+│                                                                   │
+│  机制：每个节点自动获取本地 IP（get_local_ip_auto），                   │
+│        初始化 Mooncake TransferEngine，开 RPC 端口                   │
+│        Mooncake 的 "P2PHANDSHAKE" 协议支持按 session_id 直连       │
+│                                                                   │
+│  每个节点只知道自己：                                                │
+│    hostname = 10.0.0.1（本机 IP）                                   │
+│    session_id = "10.0.0.1:54321"（IP + Mooncake RPC 端口）          │
+│                                                                   │
+│  不依赖 dist-init-addr。发现由第三层的 Bootstrap Server 协调。        │
+├──────────────────────────────────────────────────────────────────┤
+│  第三层：ZMQ Bootstrap Server（KV 传输控制面）                       │
+│  ─────────────────────────────────────                             │
+│  参数：--host 0.0.0.0                                              │
+│       --disaggregation-bootstrap-port 8998                        │
+│                                                                   │
+│  只在 Prefill 节点启动。作为 ZMQ 服务器监听。                        │
+│  每个 Prefill Worker 启动后向 Bootstrap Server 注册自己：            │
+│    PUT /route → {rank_ip, rank_port, http_port, tp_size, ...}      │
+│                                                                   │
+│  多节点时：所有 Prefill rank 通过 torch.distributed broadcast        │
+│  同步 bootstrap port（确保用 master rank 的端口）。                   │
+│                                                                   │
+│  Decode 节点**不直接知道 Bootstrap Server 的地址**——                │
+│  需要通过第四层获取。                                               │
+├──────────────────────────────────────────────────────────────────┤
+│  第四层：Router 注入（SMG / 外部负载均衡器）                          │
+│  ─────────────────────────────────────                             │
+│  机制：Router 启动时通过 HTTP GET /route 探测所有 Worker 的信息，     │
+│        然后在转发请求时把 bootstrap_host/port 注入到请求体里。        │
+│                                                                   │
+│  Router 怎么知道 Worker 的地址？                                     │
+│    启动时通过 --prefill http://10.0.0.1:30001 参数指定！            │
+│                                                                   │
+│  所以真正告诉 Decode "Prefill 在哪里" 的是启动 Router 时的手动配置。  │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+**总结：没有"自动组网"。每一层的发现机制不同：**
+
+| 层 | 谁发现谁 | 靠什么发现 |
+|---|---|---|
+| torch.distributed | Worker 找 Master | `--dist-init-addr` 手动指定 Master IP |
+| Mooncake RDMA | 各自独立初始化 | 自己 IP（auto-detect），P2P 连接 |
+| Bootstrap Server | Prefill Worker 注册 | 本机 IP + port，自注册到 Bootstrap |
+| **Router 路由** | **Router 知道所有 Worker** | **启动命令中手动指定每个 Worker 的 URL** |
+| Decode 找 Prefill | Decode 从请求中读取 | **Router 注入到请求体的 bootstrap_host** |
+
 ### 启动流程详解
 
 ```
