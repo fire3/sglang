@@ -119,6 +119,34 @@ tensor_model_parallel_fused_allreduce_rmsnorm(tensor, ...)
 | `NPUCommunicator` | Ascend NPU 通信 | HCCL |
 | `XPUCommunicator` | Intel XPU 通信 | oneCCL |
 
+### 多平台通信后端一览
+
+不同硬件平台使用不同的分布式通信后端和自定义通信器：
+
+| 设备类型 | torch.distributed 后端 | 自定义 Communicator | 底层库 |
+|---------|------------------------|-------------------|--------|
+| CUDA | nccl | PyNccl | libnccl.so |
+| ROCm/AMD | nccl（HIP 兼容层） | PyNccl | librccl.so |
+| NPU/Ascend | hccl | NpuCommunicator | torch_npu |
+| HPU/Habana | hccl | HpuCommunicator | htorch |
+| XPU/Intel | xccl | XpuCommunicator | oneCCL |
+| MUSA | mccl | PyNccl | libmccl.so |
+| CPU | gloo | 无（直接 torch.dist） | Gloo |
+| MLX/Apple | 无分布式支持 | N/A | N/A |
+
+### 各平台并行能力
+
+| 平台 | TP | PP | EP | DP | PD 分离 |
+|------|----|----|----|----|--------|
+| CUDA | ✅ NCCL | ✅ NCCL P2P | ✅ DeepEP/Mooncake | ✅ | ✅ Mooncake |
+| ROCm | ✅ RCCL | ✅ RCCL | ⚠️ 部分 | ✅ | ❌ |
+| NPU | ✅ HCCL | ✅ HCCL | ✅ AscendFuseEP | ✅ | ✅ Ascend |
+| XPU | ✅ XCCL | ❌ | ❌ | ✅ | ❌ |
+| HPU | ✅ HCCL | ❌ | ❌ | ✅ | ❌ |
+| CPU | ✅ Gloo | ❌ | ❌ | ✅ | ❌ |
+| MUSA | ✅ MCCL | ❌ | ❌ | ✅ | ❌ |
+| MLX | ❌ | ❌ | ❌ | ❌ | ❌ |
+
 ## 通信标签（`communication_tags.py`）
 
 定义了一组命名的标签常量，用于标识不同的通信操作类型，便于调试和 profiling：

@@ -117,6 +117,61 @@ PD 分离的核心挑战是高效地将 KV Cache 从 Prefill 节点传输到 Dec
 | Ascend | `ascend/` | HCCL | 华为昇腾集群 |
 | Fake | `fake/` | 内存拷贝 | 测试调试 |
 
+### NCCL vs Mooncake
+
+NCCL 和 Mooncake 都涉及跨 GPU 数据传输，但在 PD 分离架构中的角色完全不同：
+
+| | NCCL | Mooncake |
+|---|---|---|
+| **用途** | TP/PP 组内的张量集合通信 | Prefill→Decode 的 KV Cache 传输 |
+| **通信对象** | 同一节点内的 GPU，或 PP 跨机 GPU | Prefill 节点 GPU → Decode 节点 GPU |
+| **传输内容** | 激活值（hidden states）、梯度 | KV Cache（key/value 张量） |
+| **时机** | 每层前向传播中（同步） | Prefill 完成后（异步） |
+| **协议** | NVIDIA NCCL（GPU 专用） | Mooncake TransferEngine（RDMA） |
+| **通信模式** | all-reduce / all-gather / reduce-scatter | RDMA Write（一端写另一端显存） |
+
+NCCL 管的是"模型怎么算"（激活值通信），Mooncake 管的是"算完的结果怎么传"（KV Cache 传输）。两者互不替代，在一个 PD 分离部署中各司其职。
+
+### 启动命令
+
+```bash
+# Step 1: Prefill 节点
+python -m sglang.launch_server \
+  --model deepseek-v3 \
+  --tp-size 8 --nnodes 2 --node-rank 0 \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-ib-device mlx5_0
+
+# Step 2: Decode 节点
+python -m sglang.launch_server \
+  --model deepseek-v3 \
+  --tp-size 8 --nnodes 2 --node-rank 0 \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-ib-device mlx5_0
+
+# Step 3: Router（SMG）
+python -m sglang_router.launch_router \
+  --pd-disaggregation \
+  --prefill http://127.0.0.1:30000 \
+  --decode http://127.0.0.1:30001 \
+  --host 0.0.0.0 --port 8000
+```
+
+### 异构 TP
+
+Prefill 和 Decode 可使用不同的 `tp-size`。例如 Prefill 用 `--tp-size 16` 加速 prompt 处理，Decode 用 `--tp-size 8` 节省显存。需要设置环境变量 `SGLANG_DISAGG_STAGING_BUFFER=1`，由 staging buffer 在不同 TP 布局之间重新排列数据。
+
+### 无 RDMA 调试
+
+```bash
+# TCP 模式（无 RDMA 时调试）
+--disaggregation-transfer-backend mooncake_tcp
+# Fake 模式（单机模拟）
+--disaggregation-transfer-backend fake
+```
+
 ## PD 分离的收益
 
 1. **独立扩缩容**：Prefill 池和 Decode 池可以按不同比例扩展（如 Prefill:Decode = 1:3）

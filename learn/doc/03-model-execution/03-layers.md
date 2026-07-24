@@ -36,7 +36,7 @@ layers/
 
 ## 核心层详解
 
-### 1. 张量并行线性层（`linear.py`）
+### 1. 张量并行线性层（`linear.py`） <!-- anchor: tp-linear-layers -->
 
 这是 SGLang 中**最重要的基础设施层**。所有线性变换都通过这里的类实现，它们内建了张量并行（TP）支持。
 
