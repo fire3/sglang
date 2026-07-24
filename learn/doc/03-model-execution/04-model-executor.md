@@ -13,6 +13,7 @@ model_executor/
 ├── model_runner.py              ← 核心编排器（~73k 行）
 ├── forward_batch_info.py        ← ForwardBatch 数据类
 ├── forward_context.py           ← 线程本地前向上下文
+├── mindspore_runner.py          ← MindSpore 分布式初始化（仅 NPU）
 ├── model_runner_components/     ← Runner 子组件
 │   ├── attention_backend_setup.py
 │   ├── cuda_graph_setup.py
@@ -29,6 +30,25 @@ model_executor/
     ├── full_cuda_graph_backend.py
     ├── breakable_cuda_graph_backend.py
     └── tc_piecewise_cuda_graph_backend.py
+
+# 平台相关的目录（位于 model_executor 外部）
+hardware_backend/                 ← 硬件后端目录
+├── npu/                         ← Ascend NPU
+│   ├── attention/              ← NPU 注意力后端（ascend_backend 等）
+│   ├── graph_runner/           ← NPUGraphRunner
+│   └── sampler/                ← NPU 采样内核
+├── xpu/                         ← Intel XPU
+│   ├── graph_runner/           ← XPUGraphRunner
+│   └── attention/              ← XPU 注意力后端
+└── musa/                        ← MUSA (DCU)
+    └── attention/              ← MUSA 注意力后端
+
+platforms/                        ← 平台抽象层
+├── interface.py                 ← SRTPlatform 基类
+├── device_mixin.py              ← DeviceMixin + PlatformEnum
+├── cuda.py                      ← CudaSRTPlatform
+├── rocm.py                      ← RocmSRTPlatform
+└── cpu.py                       ← CpuSRTPlatform
 ```
 
 ## ModelRunner：核心编排器
@@ -133,6 +153,170 @@ CUDA Graph 是 SGLang 性能优化的关键。`model_runner_components/cuda_grap
 | `breakable_cuda_graph_backend` | 支持提前退出 | 变长序列 |
 | `tc_piecewise_cuda_graph_backend` | 分段编译 | torch.compile 集成 |
 
+## 多平台支持（Multi-Platform）
+
+SGLang 不仅支持 NVIDIA CUDA，还通过**分层平台抽象**支持多种硬件后端，包括 Ascend NPU（华为）、Intel XPU、AMD ROCm、MUSA（DCU）和 CPU 推理。
+
+### 平台抽象层（`platforms/`）
+
+`python/sglang/srt/platforms/` 定义了统一平台接口，解决不同硬件的差异化需求：
+
+| 文件 | 平台 | 关键能力 |
+|------|------|---------|
+| `interface.py` | `SRTPlatform` 基类 | 定义 `support_cuda_graph()`、`supports_fp8()`、`get_default_attention_backend()` 等抽象接口 |
+| `cuda.py` | `CudaSRTPlatform` | 支持 FP8、CUDA Graph、Piecewise Graph |
+| `rocm.py` | `RocmSRTPlatform` | 继承 `CudaDeviceMixin`（共用 `torch.cuda` HIP shim），保守默认值 |
+| `cpu.py` | `CpuSRTPlatform` | 全部返回 False，使用 gloo 分布式后端 |
+| `device_mixin.py` | `DeviceMixin` | `PlatformEnum`（CUDA/ROCM/CPU/XPU/MUSA/NPU/TPU/MPS/OOT）+ 查询方法 |
+
+平台自动发现（`__init__.py`）：
+```python
+# 优先级：SGLANG_USE_CPU_ENGINE → CUDA 可用 → ROCm(hip) → 回退基类
+# OOT 插件通过 entry_points "sglang.srt.platforms" 注册
+```
+
+### 平台检测函数（遗留机制）
+
+位于 `python/sglang/srt/utils/common.py`，在 `layers/` 和 `model_executor/` 中被广泛使用（200+ 处）：
+
+| 函数 | 检测方式 | 影响范围 |
+|------|---------|---------|
+| `is_cuda()` | `torch.cuda.is_available() and torch.version.cuda` | 默认 CUDA 路径 |
+| `is_hip()` | `torch.version.hip is not None` | ROCm 分支 |
+| `is_npu()` | `hasattr(torch, "npu")` | Ascend NPU 分支 |
+| `is_xpu()` | `hasattr(torch, "xpu")` | Intel XPU 分支 |
+| `is_musa()` | `torch.version.musa` | MUSA DCU 分支 |
+| `is_cpu()` | `SGLANG_USE_CPU_ENGINE=1` | CPU 推理 |
+
+代码库正处于**双层平台过渡期**：遗留的 `is_*()` 函数驱动绝大多数平台分支，新的 `current_platform` 单例提供更清晰的 OOT 插件支持。
+
+### 平台对比：模型执行核心差异
+
+下图展示了各平台在模型执行器关键环节的实现差异：
+
+```
+                       ┌────────────────────────────────────────────────────────────┐
+                       │                    model_runner.py                         │
+                       │  初始化 → 前向传播 → 结果返回                               │
+                       └────┬──────────┬──────────┬──────────┬──────────┬──────────┘
+                            │          │          │          │          │
+         ┌──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┐
+         │       CUDA       │   ROCm   │   NPU    │   XPU    │   MUSA   │   CPU    │
+─────────┼──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+Graph    │ 支持              │ 不支持   │ NPU      │ XPU      │ 不支持   │ 不支持   │
+Runner   │ CUDA Graph       │          │ Graph    │ Graph    │          │          │
+─────────┼──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+默认     │ FlashInfer /     │ 同CUDA  │ Ascend   │ Intel    │ MUSA     │ torch    │
+注意力   │ FlashAttention   │ (HIP)   │ 后端     │ AMX 后端 │ FlashAttn│ SDPA     │
+─────────┼──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+FP8 支持 │ ✓                │ ✗        │ ✗        │ ✗        │ ✗        │ ✗        │
+─────────┼──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+Piecewise│ 支持              │ ✗        │ 支持     │ 支持     │ ✗        │ ✗        │
+编译     │                  │          │ (NPU)    │ (XPU)    │          │          │
+─────────┼──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+专用     │ 标准 Inductor    │ 同CUDA  │ 昇腾     │ Intel    │ —        │ —        │
+编译器   │                  │          │ CANN     │ oneDNN   │          │          │
+─────────┼──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+分布式   │ NCCL             │ RCCL     │ HCCL     │ oneCCL   │ —        │ Gloo     │
+通信     │                  │          │          │          │          │          │
+─────────┼──────────────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+量化     │ FP8/INT4/AWQ/    │ 同CUDA  │ NPU      │ —        │ —        │ —        │
+方案     │ GPTQ/GGUF...     │ (受限)   │ MXFP4    │          │          │          │
+─────────┴──────────────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+```
+
+### Graph Runner 的平台分发
+
+`cuda_graph_setup.py` 根据设备类型选择对应的 Graph Runner：
+
+```python
+# cuda_graph_setup.py 中的分发逻辑
+graph_runner_map = {
+    "cuda": DecodeCudaGraphRunner,
+    "npu":  NPUGraphRunner,       # hardware_backend/npu/graph_runner/
+    "xpu":  XPUGraphRunner,       # hardware_backend/xpu/graph_runner/
+    "musa": DecodeCudaGraphRunner, # 复用 CUDA 路径
+    "cpu":  DecodeCudaGraphRunner, # CPU 回退
+}
+```
+
+各平台 Graph Runner 的位置和实现：
+
+| 平台 | Graph Runner | 文件路径 | 实现差异 |
+|------|-------------|---------|---------|
+| CUDA | `DecodeCudaGraphRunner` | `runner/decode_cuda_graph_runner.py` | 标准 CUDA Graph 捕获 |
+| NPU  | `NPUGraphRunner` | `hardware_backend/npu/graph_runner/` | 华为昇腾专用图捕获，支持 `torch_npu.graph` |
+| XPU  | `XPUGraphRunner` | `hardware_backend/xpu/graph_runner/` | Intel XPU 图捕获 |
+| ROCm | 无独立实现 | — | 共享 `CudaDeviceMixin`，但 `support_cuda_graph()` 返回 False，走 eager 路径 |
+
+### NPU（Ascend）特有的 MindSpore 集成
+
+`mindspore_runner.py` 仅在 `model_impl=MINDSPORE` 且 `is_npu()` 时激活。它的职责**不是**执行模型前向，而是初始化 MindSpore 分布式运行时：
+
+```python
+# mindspore_runner.py 的核心功能
+def init_mindspore_env():
+    # 1. 设置 MindSpore 环境变量
+    os.environ["MS_ROLE"] = "MS_WORKER"
+    os.environ["MS_WORKER_NUM"] = str(world_size)
+
+    # 2. 初始化 Ascend 设备
+    ms.set_device("Ascend", local_rank)
+
+    # 3. 复用已有的 torch HCCL 通信器
+    #    → 从 torch 进程组提取 hccl 句柄
+    #    → 传入 MindSpore create_group()
+    #    → 实现 torch + MindSpore 共享同一个通信环
+    reuse_hccl_comm(torch_group, ms_group)
+```
+
+这种设计使得 SGLang 的模型定义（PyTorch）与 MindSpore 后端可以共存于同一分布式环境中。
+
+### 注意力后端的平台分发
+
+`RadixAttention` 在运行时通过 `attention_registry.py` 根据平台选择后端：
+
+```python
+# AttentionArch.dsv4 的分发示例
+if _is_npu:
+    backend_cls = AscendAttnBackend        # NPU 专用
+elif _is_hip:
+    backend_cls = DeepseekV4HipRadixBackend # ROCm 专用
+else:
+    backend_cls = DeepseekV4AttnBackend     # CUDA 默认
+```
+
+### MultiPlatformOp：算子级平台分发
+
+`layers/utils/multi_platform.py` 中的 `MultiPlatformOp` 提供了算子级别的多平台路由：
+
+```python
+class MultiPlatformOp:
+    def forward(self, *args, **kwargs):
+        # 按优先级尝试各平台实现
+        if is_cuda():    return self.forward_cuda(*args, **kwargs)
+        if is_hip():     return self.forward_hip(*args, **kwargs)   # → 委托给 forward_cuda
+        if is_npu():     return self.forward_npu(*args, **kwargs)   # → 委托给 forward_native
+        if is_xpu():     return self.forward_xpu(*args, **kwargs)   # → 委托给 forward_native
+        if is_musa():    return self.forward_musa(*args, **kwargs)  # → 委托给 forward_native
+        if is_cpu():     return self.forward_cpu(*args, **kwargs)   # → 委托给 forward_native
+        # OOT 平台通过 current_platform.get_dispatch_key_name() 查找
+        return self._oot_forward_registry[key](*args, **kwargs)
+```
+
+关键设计：ROCm 的 `forward_hip()` 委托给 `forward_cuda()`，因为 AMD ROCm 兼容 CUDA 编程模型。NPU/XPU/MUSA/CPU 则委托给 `forward_native()`（纯 PyTorch 实现）。
+
+### 各平台在模型执行中的要点总结
+
+| 方面 | CUDA（NVIDIA） | ROCm（AMD） | NPU（Ascend） | XPU（Intel） | MUSA（DCU） | CPU |
+|------|----------------|-------------|---------------|--------------|-------------|-----|
+| 推理性能 | ★★★★★ | ★★★★☆ | ★★★★☆ | ★★★☆☆ | ★★★☆☆ | ★★☆☆☆ |
+| 功能完整度 | 100%（参考实现） | ~80% | ~75% | ~60% | ~50% | ~40% |
+| Graph 加速 | 完整 CUDA Graph | 不支持（Eager） | NPU Graph | XPU Graph | 不支持 | 不支持 |
+| 注意力后端 | 15+ 种选择 | FlashInfer(HIP) | Ascend 定制 | Intel AMX | MUSA FlashAttn | torch SDPA |
+| 分布式后端 | NCCL | RCCL | HCCL | oneCCL | — | Gloo |
+| 特有组件 | — | — | MindSpore Runner<br>NPU MXFP4 量化 | XPU piecewise 编译 | — | — |
+
 ## 前向执行器（runner/）
 
 `BaseRunner` 定义前向执行的接口：
@@ -235,3 +419,6 @@ ModelRunner.forward(ScheduleBatch)
 - 理解三种 ForwardMode（Prefill / Decode / Extend）的区别
 - 理解 CUDA Graph 的三种后端策略及应用场景
 - 掌握 TP Worker 内部从 ScheduleBatch 到 LogitsProcessorOutput 的完整执行链路
+- **理解 SGLang 的多平台架构**：`platforms/` 抽象层 vs 遗留 `is_*()` 检测函数
+- **了解六种平台（CUDA/ROCm/NPU/XPU/MUSA/CPU）在模型执行中的核心差异**
+- **掌握 Graph Runner 的平台分发机制和 MindSpore 集成的特殊设计**
