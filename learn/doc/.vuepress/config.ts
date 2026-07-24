@@ -92,6 +92,18 @@ export default defineUserConfig({
           "/05-memory-performance/08-batch-overlap-rust.md",
         ],
       },
+      {
+        text: "阶段六：工程实践与社区贡献",
+        link: "/06-engineering/",
+        children: [
+          "/06-engineering/01-testing.md",
+          "/06-engineering/02-ci-cd.md",
+          "/06-engineering/03-debugging.md",
+          "/06-engineering/04-code-style-env.md",
+          "/06-engineering/05-docs-contributing.md",
+          "/06-engineering/06-benchmark-tools.md",
+        ],
+      },
     ],
   }),
 
