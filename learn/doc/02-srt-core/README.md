@@ -14,6 +14,7 @@
 8. [Detokenizer Manager](08-detokenizer.md)
 9. [运行时上下文（RuntimeContext）](09-runtime-context.md)
 10. [可观测性（Observability）](10-observability.md)
+11. [Mooncake 传输引擎与 PD 分离部署](11-mooncake-transfer.md)
 
 ## 请求处理管道概览
 
