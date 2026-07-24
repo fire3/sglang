@@ -316,6 +316,128 @@ Prefill 进程 → RDMA Write → Decode 进程
 | **Router 路由** | **Router 知道所有 Worker** | **启动命令中手动指定每个 Worker 的 URL** |
 | Decode 找 Prefill | Decode 从请求中读取 | **Router 注入到请求体的 bootstrap_host** |
 
+### NCCL 在 PD 分离中的角色
+
+NCCL 和 Mooncake 经常被混淆，因为它们都涉及跨 GPU 数据传输。但它们在 PD 分离架构中的角色完全不同：
+
+| | NCCL | Mooncake |
+|---|---|---|
+| **用途** | TP/PP 组内的张量集合通信 | Prefill→Decode 的 KV Cache 传输 |
+| **通信对象** | 同一节点内的 GPU，或 PP 的跨机 GPU | Prefill 节点 GPU → Decode 节点 GPU |
+| **传输内容** | 激活值（hidden states）、梯度 | KV Cache（已计算好的 key/value 张量） |
+| **时机** | 每层前向传播中（同步） | Prefill 完成后（异步） |
+| **协议** | NVIDIA NCCL（GPU 专用） | Mooncake TransferEngine（RDMA） |
+| **通信模式** | all-reduce / all-gather / reduce-scatter | RDMA Write（一端写另一端显存） |
+
+#### 在 PD 分离中，NCCL 和 Mooncake 各管一段
+
+```
+单个 Prefill 节点内部（TP=4）：
+┌──────────────────────────────────────┐
+│  GPU 0 ──NCCL all-reduce── GPU 1    │
+│    │                                  │
+│  NCCL all-reduce    NCCL all-reduce  │
+│    │                                  │
+│  GPU 2 ──NCCL all-reduce── GPU 3    │
+│                                      │
+│  ← 4 张 GPU 组成 TP 组               │
+│  ← 每层前向传播后做 NCCL all-reduce  │
+│  ← 所有 GPU 持有完整的模型分片        │
+└──────────────────────────────────────┘
+         │
+         │ Mooncake RDMA Write（跨节点）
+         │ Prefill 算完 KV Cache 后，从 4 张 GPU 直接写入 Decode 的 4 张 GPU
+         ▼
+单个 Decode 节点内部（TP=4）：
+┌──────────────────────────────────────┐
+│  GPU 0 ──NCCL all-reduce── GPU 1    │
+│    │    ← KV Cache 已就绪            │
+│  NCCL all-reduce    NCCL all-reduce  │
+│    │                                  │
+│  GPU 2 ──NCCL all-reduce── GPU 3    │
+│                                      │
+│  ← 4 张 GPU 组成 TP 组               │
+│  ← 拿着 Mooncake 传来的 KV 继续 decode│
+└──────────────────────────────────────┘
+```
+
+#### `--dist-init-addr` 到底起了什么作用？
+
+`--dist-init-addr` 的目的是为 **torch.distributed** 建立初始通信域，而不是为 Mooncake。
+
+```
+--dist-init-addr 10.0.0.1:25000
+```
+
+等价于设置：
+
+```
+export MASTER_ADDR=10.0.0.1
+export MASTER_PORT=25000
+```
+
+工作机制：
+
+```python
+# bootstrap.py:170-185
+# 构建 tcp://10.0.0.1:25000
+init_method = f"tcp://{ip}:{port}"
+
+# parallel_state.py:2004
+torch.distributed.init_process_group(
+    backend="nccl",           # 多 GPU 用 NCCL
+    init_method=init_method,   # 通过 TCP 发现 master
+    world_size=world_size,     # nnodes * tp_size
+    rank=rank,                 # 全局 rank
+)
+```
+
+1. **Rank 0 节点**（`--node-rank 0`）在 `10.0.0.1:25000` 启动 `TCPStore`
+2. **其他节点**连接这个地址完成注册
+3. 所有节点就绪后，`torch.distributed` 创建 NCCL 通信组（TP group、PP group 等）
+
+**PD 分离有独立的 Prefill 集群和 Decode 集群**，每个集群有自己的 `dist-init-addr`：
+
+```bash
+# Prefill 集群（2 节点，TP=8，共 16 GPU）
+节点 A（rank 0）：--dist-init-addr 10.0.0.1:25000 --nnodes 2 --node-rank 0
+节点 B（rank 1）：--dist-init-addr 10.0.0.1:25000 --nnodes 2 --node-rank 1
+
+# Decode 集群（2 节点，TP=8，共 16 GPU）
+节点 A（rank 0）：--dist-init-addr 10.0.0.3:25000 --nnodes 2 --node-rank 0
+节点 B（rank 1）：--dist-init-addr 10.0.0.3:25000 --nnodes 2 --node-rank 1
+```
+
+**Prefill 集群和 Decode 集群的 torch.distributed 是相互独立的**——它们各自初始化自己的 NCCL 通信域。两个集群之间**没有 NCCL 连接**。KV Cache 的跨集群传输完全由 Mooncake RDMA 完成。
+
+#### 为什么 Prefill 和 Decode 不能共享同一个 NCCL 通信域？
+
+因为 NCCL 要求所有 rank 在同一个 `init_process_group` 中，这意味着：
+
+- 所有 GPU 必须同时启动
+- 所有 GPU 必须在同一个拓扑中
+- 如果 Prefill 有 16 GPU、Decode 有 8 GPU，总 world_size = 24，但 Prefill 和 Decode 的 TP 规模不同，无法划分合理的 TP group
+
+PD 分离的核心优势就是两个集群**独立扩缩**，所以它们各自维护自己的 NCCL 域。
+
+#### 多节点 TP 时 NCCL 也能跨机
+
+前面说 NCCL 是"节点内"通信，但 NCCL 本身也支持跨机（通过 `--dist-init-addr` + `--nnodes`）：
+
+```bash
+# TP=16 跨 2 节点：NCCL 跨机 all-reduce
+python -m sglang.launch_server \
+  --tp-size 16 \
+  --nnodes 2 \
+  --dist-init-addr 10.0.0.1:25000
+```
+
+这种情况下，NCCL 会在节点间通过 RDMA（如果网卡支持）或 TCP 做 all-reduce。但 NCCL 跨机延迟高于 NVLink 本地，所以通常只在单机内做 TP，跨机用 PP/EP/PD。
+
+#### 一句话总结
+
+**NCCL 管的是"模型怎么算"（激活值通信），Mooncake 管的是"算完的结果怎么传"（KV Cache 传输）。两者互不替代，在一个 PD 分离部署中各司其职。**
+
 ### 启动流程详解
 
 ```
