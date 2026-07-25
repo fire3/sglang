@@ -103,6 +103,82 @@ TpModelWorker.forward_batch_generation(schedule_batch)
 Scheduler 获取采样结果
 ```
 
+## TP 各阶段的通信开销分析
+
+TP 的通信模式看似简单（all-reduce / all-gather），但在 Prefill 和 Decode 两个阶段中，通信开销的特征截然不同。
+
+### Prefill 阶段
+
+Prefill 阶段并行处理全部输入 token，计算量大，通信带宽往往不是瓶颈：
+
+```
+通信量（每层 each all-reduce）
+  = batch_size × seq_len × hidden_size × 2   （激活值 fp16）
+  = O(seq_len × hidden_size)
+
+示例：batch=1, seq_len=4096, hidden_size=4096
+  → 每次 all-reduce 传输约 32 MB
+```
+
+在 Prefill 中，计算时间远大于通信时间，**通信可被计算流水线重叠掩盖**。SGLang 通过 `tensor_model_parallel_fused_allreduce_rmsnorm` 等融合内核将 all-reduce 与后续的 RMSNorm 计算重叠，进一步降低通信开销的感知。
+
+### Decode 阶段
+
+Decode 阶段逐 token 生成，每步只计算一个 token，计算量极小：
+
+```
+通信量（每层 each all-reduce）
+  = batch_size × 1 × hidden_size × 2
+  = O(hidden_size)
+
+示例：batch=64, seq_len=1, hidden_size=4096
+  → 每次 all-reduce 传输约 0.5 MB（但每步都要做！）
+```
+
+此时 **all-reduce 延迟成为主要瓶颈**，因为计算量太小无法掩盖通信。典型延迟数据：
+
+| 互联方式 | 带宽 | 单次 all-reduce 延迟 (64B hidden) |
+|---------|------|----------------------------------|
+| NVLink 4 (H100) | 900 GB/s | ~3-5 µs |
+| NVLink 3 (A100) | 600 GB/s | ~5-8 µs |
+| PCIe 5.0 x16 | 64 GB/s | ~15-25 µs |
+| RoCE/RDMA (跨节点) | 200-400 Gb/s | ~50-100 µs |
+
+### Logits all-gather 的特殊开销
+
+在模型最后一层，TP 需要对 logits 做 all-gather 以合并完整的词表概率分布：
+
+```
+通信量（all-gather logits）
+  = batch_size × vocab_size × 2
+
+示例：vocab_size=128256（如 Llama-3）
+  batch=64 → 约 16 MB
+  batch=1  → 约 0.25 MB
+```
+
+- **Prefill** 中 logits all-gather 开销可被前向计算掩盖
+- **Decode** 中每步都需要 all-gather logits，对于大词表模型（如 Llama-3 128k 词表），这是 Decode 阶段 TP 通信开销的主要来源之一
+
+### SGLang 的优化手段
+
+| 优化手段 | 原理 | 适用阶段 |
+|---------|------|---------|
+| **融合 all-reduce + RMSNorm** | 将 all-reduce 结果直接传入 RMSNorm 计算，减少内核启动和显存读写 | Prefill + Decode |
+| **CustomAllreduce** | 基于 CUDA 内核的自定义 all-reduce，利用 NVLink 拓扑做优化 | Decode（延迟敏感） |
+| **PP 与 TP 结合** | PP 减少了单阶段内层数，从而间接减少 TP all-reduce 的次数 | 两者 |
+| **TP 与 DP 结合** | DP 不引入额外通信，降低 TP 组大小可减少 all-reduce 延迟 | Decode（控制延迟） |
+
+### Prefill 与 Decode 的通信开销对比
+
+| 维度 | Prefill | Decode |
+|------|---------|--------|
+| 单次通信量 | 大（O(seq_len × hidden)） | 小（O(hidden)） |
+| 通信步数 | 每层 1~2 次 all-reduce | 每层 + logits all-gather |
+| 通信能否掩盖 | ✅ 能被计算掩盖 | ❌ 难以掩盖 |
+| 延迟敏感度 | 低 | **高**（每步 ~5-100µs） |
+| 主要瓶颈 | 计算带宽 | **通信延迟** |
+
 ## TP 的优缺点
 
 **优点：**

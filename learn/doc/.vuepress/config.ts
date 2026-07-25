@@ -28,6 +28,7 @@ export default defineUserConfig({
           "/01-overview/04-build-system.md",
           "/01-overview/05-frontend-language.md",
           "/01-overview/06-cli-and-tools.md",
+          "/01-overview/07-foundational-concepts.md",
         ],
       },
       {

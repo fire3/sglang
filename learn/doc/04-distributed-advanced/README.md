@@ -74,3 +74,22 @@
 3. 扩展到**流水线并行**和**数据并行**
 4. 然后深入**专家并行**（MoE 模型必需）
 5. 最后理解**PD 分离**和**推测解码**这两个 SGLang 的特色创新
+
+## 推理各阶段通信开销总览
+
+下表总结了推理过程中每种并行策略在 **Prefill**（预填充）和 **Decode**（逐 token 生成）两个阶段中的通信模式、通信量及开销瓶颈：
+
+| 策略 | 通信模式 | Prefill 通信特征 | Decode 通信特征 | 主要开销来源 |
+|------|---------|-----------------|-----------------|-------------|
+| **TP** (张量并行) | all-reduce / all-gather | 激活量大：O(seq_len × hidden_size)，**计算可掩盖通信**（计算密集型） | 激活量小：O(hidden_size)，**通信延迟主导**（内存密集型） | ① Decode 阶段通信不可掩盖，成为延迟瓶颈<br>② all-gather logits 随词表增大（O(vocab_size)）<br>③ 长序列时 Prefill 通信量线性增长 |
+| **PP** (流水线并行) | P2P send/recv | 激活量 O(seq_len × hidden_size)，跨阶段串行传递 | 激活量 O(hidden_size)，逐 token 传递 | ① **流水线气泡**：填满/排空阶段的 GPU 空闲<br>② Micro-batch 数量不足时无法掩盖 P2P 延迟<br>③ 跨节点 PP 受网络带宽限制（远慢于 NVLink） |
+| **DP** (数据并行) | 请求分发（零通信） | 无 GPU 间通信 | 无 GPU 间通信 | ① **负载不均**：长请求与短请求混部导致尾延迟<br>② DP Attention 引入 all-gather/all-reduce，通信量 O(batch × seq_len) |
+| **EP** (专家并行) | all-to-all | token 分发：O(n_tokens × hidden_size)，需交换两次 | 同左，但 Decode batch 更大导致通信量上升 | ① **all-to-all 通信量 O(N²)**（相比 all-reduce 的 O(N)）<br>② **专家负载不均**：热门专家收到过多 token<br>③ "incast" 现象：多节点同时向同一节点写入 |
+| **PD 分离** | RDMA Write / KV 传输 | Prefill → Decode 传输整个 KV Cache | 无需额外通信（仅初始传输后） | ① **KV Cache 体积极大**：O(n_layers × seq_len × d_head × n_kv_heads)<br>② **网络带宽瓶颈**：跨集群传输延迟 ms 级<br>③ **Staging Buffer** 管理开销和内存拷贝 |
+| **推测解码** | 额外 TP all-reduce | N/A（草稿在目标模型之上运行） | 草稿→验证间额外 all-reduce | ① 目标模型验证阶段 **额外一次 all-reduce**（相对无推测时）<br>② 草稿模型推理若在不同 GPU，引入额外通信延迟 |
+
+### 关键结论
+
+- **Prefill 阶段**：计算密集 → 通信开销相对较小（可被计算掩盖），主要关注 TP 和 EP 的通信带宽
+- **Decode 阶段**：内存密集 → 通信开销成为瓶颈，TP 的 all-reduce 延迟和 PD 分离的 KV 传输是两大关键
+- **跨阶段开销**：PP 的气泡开销和 EP 的 all-to-all 负载不均是架构设计层面的挑战，不随硬件升级线性改善

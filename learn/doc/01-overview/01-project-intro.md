@@ -23,6 +23,8 @@ SGLang 是一个高性能的大语言模型（LLM）和多模态模型推理服�
 
 ### PD 分离（Prefill/Decode Disaggregation）
 
+> 💡 需要先了解 Prefill 和 Decode 的基本概念？请阅读[推理基础概念 → Prefill 与 Decode 对比](07-foundational-concepts.md#prefill-与-decode-对比)。
+
 Prefill（预填充）和 Decode（解码）两个阶段的计算特性完全不同：
 - **Prefill**：计算密集，适合用较少的 GPU 处理大量输入
 - **Decode**：内存带宽密集，适合用较多的 GPU 处理大批量请求

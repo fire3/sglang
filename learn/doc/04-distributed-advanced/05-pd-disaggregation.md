@@ -179,6 +179,84 @@ Prefill 和 Decode 可使用不同的 `tp-size`。例如 Prefill 用 `--tp-size 
 3. **提升利用率**：Decode 节点可以运行更大的批次，GPU 利用率更高
 4. **降低 TTFB（首 token 延迟）**：Prefill 节点专用化后响应更快
 
+## PD 分离的通信开销分析
+
+PD 分离引入了与传统并行策略不同的通信模式：**跨节点的 KV Cache 传输**。这不是每层每步的同步通信，而是一次性的异步大数据传输。
+
+### 通信量计算
+
+```
+KV Cache 传输量（一次 Prefill → Decode）
+  = n_layers × n_kv_heads × seq_len × d_head × 2 × sizeof(dtype)
+
+示例：Llama-3-70B, tp_size=8, seq_len=4096
+  n_layers=80, n_kv_heads=8, d_head=128
+  → 每个 TP rank 传输约 80 × 8 × 4096 × 128 × 2 × 2 = 1.34 GB
+  → 总传输量（所有 rank）= 1.34 GB × 8 = 10.7 GB
+```
+
+### 开销的主要来源
+
+| 开销类型 | 原因 | 典型影响 |
+|---------|------|---------|
+| **大块数据传输** | KV Cache 体积极大（数 GB 级别） | 传输耗时百毫秒到秒级 |
+| **网络带宽限制** | 跨集群网络（如 200-400 Gbps）远低于 NVLink（900 GB/s） | 带宽延迟约 50-200 ms |
+| **Staging Buffer 管理** | 预分配缓冲区的分配/回收/内存拷贝 | 额外 ~5-10% 延迟 |
+| **异构 TP 重排** | Prefill 和 Decode TP size 不同时，需通过 staging buffer 重排数据 | 增加重排开销 |
+| **RDMA vs TCP 差异** | RDMA 减少 CPU 参与，TCP 需要多次内存拷贝 | RDMA 延迟为 TCP 的 ~1/5 |
+
+### Prefill 内通信 vs PD 跨节点通信对比
+
+```
+┌─────────────────┐            ┌─────────────────┐
+│   Prefill 节点   │            │   Decode 节点     │
+│                  │            │                   │
+│  TP all-reduce   │            │  TP all-reduce    │
+│  (每层, 同步)     │            │  (每步, 同步)      │
+│  ~5-50 µs/次     │            │  ~3-5 µs/次       │
+│                  │            │                   │
+│  ────────────────│ KV Cache   │ ────────────────  │
+│  KV Cache 就绪   │ ────────▶  │  KV Cache 加载    │
+│                  │ RDMA Write │  跳过 Prefill     │
+│                  │  ~50-200ms │  直接进入 Decode  │
+└─────────────────┘            └─────────────────┘
+```
+
+| 通信类型 | 传输内容 | 延迟 | 频率 | 同步性 |
+|---------|---------|------|------|-------|
+| TP all-reduce | 激活值（MB 级） | µs 级 | 每层 | 同步（阻塞） |
+| KV Cache 传输 | KV cache（GB 级） | ms~s 级 | 每个请求 1 次 | 异步（不阻塞 Prefill） |
+
+### SGLang 对 PD 通信开销的优化
+
+| 优化手段 | 原理 |
+|---------|------|
+| **RDMA Write** | 通过 Mooncake/NIXL 直接写入远程 GPU 显存，避免 CPU 中转 |
+| **Staging Buffer 预分配** | 预先分配好传输缓冲区，避免运行时动态分配 |
+| **传输后端选择** | RDMA（生产）＞ TCP（调试）＞ Fake（单机测试） |
+| **异步传输 + 队列** | 通过多级队列（TransferQueue）管理传输生命周期，不阻塞 Prefill 推理 |
+| **异构 TP 优化** | Staging Buffer 自动处理不同 TP 布局间的数据重排，最小化转换开销 |
+| **Prefill 内 TP 优化** | 在 Prefill 内部使用高效 TP 减少 Prefill 耗时，进而降低 KV Cache 传输对端到端延迟的影响 |
+
+### 端到端延迟模型
+
+PD 分离的端到端延迟 = Prefill 时间 + KV Cache 传输时间 + Decode 首 token 时间
+
+```
+示例：Llama-3-70B, seq_len=4096, tp_size=8, 200 Gbps 网络
+  Prefill:          ∼300 ms
+  KV 传输:          ∼100 ms  (1.34 GB / 200 Gbps × 2)
+  Decode 首 token:  ∼15 ms
+  总延迟:           ∼415 ms
+
+无 PD 分离的直接方案：
+  Prefill:          ∼300 ms
+  Decode 首 token:  ∼15 ms
+  总延迟:           ∼315 ms
+  
+PD 分离的额外延迟 ≈ 100 ms (KV 传输)，但换来独立扩缩容和高吞吐收益
+```
+
 ## 学习产出
 
 - 理解 PD 分离的动机：Prefill 和 Decode 的资源需求差异

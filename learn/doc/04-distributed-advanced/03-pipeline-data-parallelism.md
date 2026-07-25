@@ -124,6 +124,80 @@ DP Attention 的填充模式：
 | `MAX_LEN` | all-gather 填充到最大序列长度 | 序列长度差异小 |
 | `SUM_LEN` | all-reduce 填充到序列长度总和 | 序列长度差异大 |
 
+## PP 与 DP 各阶段的通信开销分析
+
+### PP 的通信开销
+
+PP 的通信模式是 P2P send/recv，传递的是层间激活值（hidden_states）。其开销特征与 TP 截然不同：
+
+**通信量计算：**
+
+```
+单次 P2P 传输量（每对相邻阶段）
+  = batch_size × seq_len × hidden_size × 2
+
+示例：batch=1, seq_len=4096, hidden_size=4096
+  → 约 32 MB / 次
+
+Decode 阶段：
+  = batch_size × 1 × hidden_size × 2
+  → 约 0.5 MB / 次（batch=64）
+```
+
+**开销的主要来源：**
+
+| 开销类型 | 原因 | 典型影响 |
+|---------|------|---------|
+| **流水线气泡** | 填满和排空阶段部分 GPU 空闲 | 利用率损失 = (PP_size - 1) / (PP_size + micro_batches - 1) |
+| **P2P 延迟** | send/recv 跨节点时受网络延迟影响 | 单次 ~10-100µs（跨节点）|
+| **Micro-batch 数量不足** | micro_batch < PP_size 时气泡率陡增 | 利用率随 micro_batch 增加而提高 |
+| **跨节点带宽限制** | PCIe/NVLink vs 网络带宽差异 | 跨节点 PP 延迟为机内的 5-10 倍 |
+
+**Prefill vs Decode 对比：**
+
+| 维度 | Prefill | Decode |
+|------|---------|--------|
+| 单次 P2P 通信量 | 大（O(seq_len × hidden)） | 小（O(hidden)） |
+| 气泡影响 | 高（Prefill 时间长，气泡更显著） | 低（每步时间短，气泡相对小） |
+| 跨节点瓶颈 | 带宽敏感（传输大量激活值） | 延迟敏感（每步等待 P2P） |
+| SGLang 优化 | `pp_async_batch_depth` 异步重叠 | micro-batch 合并减少通信次数 |
+
+**SGLang 对 PP 通信开销的优化：**
+
+1. **异步发送 / 同步接收**：send 不阻塞主循环，接收端等待数据到达
+2. **PPProxyTensors**：只传递必要的 hidden_states 和 residual，而非完整 batch 对象
+3. **`pp_async_batch_depth`**：配置并发微批次数，让计算和 P2P 通信重叠
+4. **TP + PP 组合**：在 PP 内部使用 TP 减少单卡的层范围，从而降低单次 P2P 传输量
+
+### DP 的通信开销
+
+传统 DP 在推理过程中 **没有 GPU 间通信**，仅涉及 CPU 端的请求分发。其开销主要来自：
+
+| 开销来源 | 说明 | 缓解手段 |
+|---------|------|---------|
+| **负载不均** | 长序列请求集中在某副本 | 智能负载均衡（按 token 数） |
+| **调度延迟** | 分发请求的 CPU 开销 | 异步队列、批量分发 |
+| **尾延迟** | 慢副本拖慢整体 | 动态迁移、超时重试 |
+
+### DP Attention 的通信开销
+
+DP Attention 打破了 DP 零通信的特性，引入了额外的 GPU 间通信：
+
+```
+通信量：
+  all-gather: O(batch_size × seq_len × d_head)    ← 收集各 DP rank 的注意力输出
+  all-reduce: O(batch_size × seq_len)             ← 汇总注意力分数
+
+相比传统 DP：额外增加了注意力层的 all-gather 和 all-reduce
+```
+
+| 填充模式 | 通信量 | 适用场景 |
+|---------|-------|---------|
+| `MAX_LEN` | O(batch × max_seq_len × d_head) | 序列长度差异小 |
+| `SUM_LEN` | O(batch × sum_seq_len × d_head) | 序列长度差异大（更高效） |
+
+**注意**：DP Attention 的通信开销只在注意力层引入，远小于 TP 每层 all-reduce 的开销。但在长序列场景下，all-gather 的通信量会显著增加。
+
 ## TP + PP + DP 组合
 
 在实际部署中，三种并行策略可以组合使用：
